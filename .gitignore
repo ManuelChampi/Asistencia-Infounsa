@@ -1,0 +1,8 @@
+.local/
+node_modules/
+dist/
+dist-electron/
+logs/
+*.tsbuildinfo
+/api/src/generated/
+.env
