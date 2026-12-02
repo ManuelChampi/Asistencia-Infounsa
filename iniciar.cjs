@@ -3,16 +3,13 @@ const path = require('node:path');
 const net = require('node:net');
 const { randomBytes } = require('node:crypto');
 const { spawn, spawnSync } = require('node:child_process');
+const { once } = require('node:events');
 const { setTimeout: wait } = require('node:timers/promises');
 
 const root = __dirname;
 const api = path.join(root, 'api');
 const desktop = path.join(root, 'desktop');
-const local = path.join(root, '.local');
-const dbData = path.join(local, 'mysql');
-const localConfig = path.join(local, 'credenciales.json');
 const dbName = 'asistencia_local';
-const apiUrl = 'http://127.0.0.1:43000';
 const verify = process.argv.includes('--verificar');
 const sqlFolder = path.join(root, 'database', 'init');
 const demoSede = '84c8a8ca-8ea4-41e9-add6-2b077bcd701a';
@@ -46,7 +43,7 @@ function build(cwd, script, args = []) {
   if (result.status !== 0) throw new Error(`Falló la compilación en ${path.basename(cwd)}.`);
 }
 
-function background(file, args, label, options) {
+function background(local, file, args, label, options) {
   const log = fs.openSync(path.join(local, label + '.log'), 'a');
   const child = spawn(file, args, { ...options, stdio: ['ignore', log, log], windowsHide: true });
   fs.closeSync(log);
@@ -63,16 +60,20 @@ async function until(probe, child, label) {
   throw new Error(`${label} no respondió. Revisa los registros de la carpeta .local.`);
 }
 
-async function run() {
+async function run({ dataDirectory = path.join(root, '.local'), apiPort: requestedPort = 43000, onReady } = {}) {
+  const local = path.resolve(dataDirectory);
+  const dbData = path.join(local, 'mysql');
+  const localConfig = path.join(local, 'credenciales.json');
   const mysql = mysqlBin();
   const electron = path.join(desktop, 'node_modules', 'electron', 'dist', 'electron.exe');
   if (!fs.existsSync(electron) || !fs.existsSync(path.join(api, 'src', 'generated', 'prisma', 'client.ts'))) {
     throw new Error('Faltan dependencias o el cliente Prisma. Sigue el paso de instalación del README.');
   }
-  await resolveLocalPort(43000).catch(error => {
+  const apiPort = await resolveLocalPort(requestedPort).catch(error => {
     if (error.code !== 'EADDRINUSE') throw error;
-    throw new Error('El puerto 43000 está ocupado. Cierra el servicio que lo usa antes de iniciar esta copia.');
+    throw new Error(`El puerto ${requestedPort} está ocupado. Cierra el servicio que lo usa antes de iniciar esta copia.`);
   });
+  const apiUrl = `http://127.0.0.1:${apiPort}`;
   console.log('Compilando Asistencia…');
   build(api, 'node_modules/typescript/bin/tsc', ['--incremental', 'false']);
   build(desktop, 'node_modules/typescript/bin/tsc');
@@ -110,7 +111,7 @@ async function run() {
     fs.closeSync(log);
     if (init.status !== 0) throw new Error('No se pudo inicializar la base local. Revisa .local/mysql.log.');
   }
-  const db = background(path.join(mysql, 'mysqld.exe'),
+  const db = background(local, path.join(mysql, 'mysqld.exe'),
     [...mysqlArgs, '--bind-address=127.0.0.1', `--port=${dbPort}`, '--mysqlx=OFF', '--console'], 'mysql', { cwd: local });
   let apiProcess;
   let clientProcess;
@@ -172,18 +173,48 @@ async function run() {
       fs.writeFileSync(initialized, 'Base preparada.\n');
     }
 
-    apiProcess = background(process.execPath, [path.join(api, 'dist', 'main.js')], 'api', { cwd: api, env: {
-      ...process.env, NODE_ENV: 'development', PORT: '43000', MYSQL_SSL: 'false', JWT_SECRET: config.jwt,
-      MYSQL_CACHING_RSA_PUBLIC_KEY_FILE: path.join(dbData, 'public_key.pem'),
-      DATABASE_URL: `mysql://asistencia_app:${config.database}@127.0.0.1:${dbPort}/${dbName}`,
-    } });
-    await until(async () => {
-      try {
-        const response = await fetch(apiUrl + '/health', { signal: AbortSignal.timeout(1400) });
-        return response.ok && (await response.json()).database === 'connected';
-      } catch { return false; }
-    }, apiProcess, 'API de Asistencia');
+    async function startApi() {
+      if (apiProcess?.exitCode === null && apiProcess.signalCode === null) return;
+      apiProcess = background(local, process.execPath, [path.join(api, 'dist', 'main.js')], 'api', {
+        cwd: onReady ? local : api,
+        env: {
+          ...process.env, NODE_ENV: 'development', PORT: String(apiPort), MYSQL_SSL: 'false', JWT_SECRET: config.jwt,
+          MYSQL_CACHING_RSA_PUBLIC_KEY_FILE: path.join(dbData, 'public_key.pem'),
+          DATABASE_URL: `mysql://asistencia_app:${config.database}@127.0.0.1:${dbPort}/${dbName}`,
+        },
+      });
+      await until(async () => {
+        try {
+          const response = await fetch(apiUrl + '/health', { signal: AbortSignal.timeout(1400) });
+          return response.ok && (await response.json()).database === 'connected';
+        } catch { return false; }
+      }, apiProcess, 'API de Asistencia');
+    }
+    await startApi();
     console.log(`API conectada a MySQL. ${apiUrl}/health`);
+
+    if (onReady) {
+      await onReady({
+        url: apiUrl,
+        electron,
+        desktop,
+        login: { username: 'admin_local', password: config.admin },
+        pids: () => ({ api: apiProcess.pid, mysql: db.pid }),
+        sql: statement => {
+          const result = query(statement, dbName);
+          if (result.status !== 0) throw new Error(result.stderr || 'No se pudo ejecutar SQL de prueba.');
+          return result.stdout.trim();
+        },
+        stopApi: async () => {
+          if (apiProcess.exitCode !== null || apiProcess.signalCode !== null) return;
+          const stopped = once(apiProcess, 'exit');
+          apiProcess.kill();
+          await stopped;
+        },
+        startApi,
+      });
+      return;
+    }
 
     if (verify) {
       const response = await fetch(apiUrl + '/auth/login', {
@@ -221,7 +252,11 @@ async function run() {
   }
 }
 
-run().catch(error => {
-  console.error(error.message);
-  process.exitCode = 1;
-});
+module.exports = { run };
+
+if (require.main === module) {
+  run().catch(error => {
+    console.error(error.message);
+    process.exitCode = 1;
+  });
+}

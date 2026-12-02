@@ -1,8 +1,10 @@
 .local/
+/.qa/
 node_modules/
 dist/
 dist-electron/
 logs/
 *.tsbuildinfo
 /api/src/generated/
+/api/coverage/
 .env

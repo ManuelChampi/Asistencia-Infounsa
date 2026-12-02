@@ -9,7 +9,8 @@
     "dev": "tsc && node --watch dist/main.js",
     "postinstall": "prisma generate",
     "test:integration:mysql": "node scripts/test-mysql-integration.mjs",
-    "test": "jest"
+    "test": "jest",
+    "test:g07": "jest --config jest.g07.config.js --runInBand --coverage"
   },
   "dependencies": {
     "@nestjs/common": "11.1.24",
